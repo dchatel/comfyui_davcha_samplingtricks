@@ -7,7 +7,6 @@ from tqdm.auto import trange
 import comfy.utils
 import comfy.model_sampling
 import comfy.latent_formats
-from comfy.nested_tensor import NestedTensor
 
 from .noise import create_radial_filter
 
@@ -153,9 +152,12 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
     partial_anchor = noise_anchor < 1.0 or bool((anchor_spectrum < 1.0).any())
     generator = torch.Generator().manual_seed(extra_args.get("seed", 0) + 1)
 
+    # Multi-stream latents (LTXAV, MiniMax H3 video+audio) reach the sampler flat-packed as [B, 1, N]
+    latent_shapes = model_k.inner_model.inner_model.latent_shapes
+    packed = len(latent_shapes) > 1
+
     x = noise
-    nested = isinstance(x, NestedTensor)
-    h_orig, w_orig = (x.unbind()[0] if nested else x).shape[-2:]
+    h_orig, w_orig = latent_shapes[0][-2:]
     s_in = x.new_ones([x.shape[0]])
 
     n_active = int((sigmas[1:] > 0).sum())
@@ -205,18 +207,20 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
             x = denoised
             continue
 
-        x_main = x.unbind()[0] if nested else x
         if i < n_scale:
             factor = 1.0 + (scale_ratio - 1.0) * (i + 1) / n_scale
             size = (max(2, int(round(h_orig * factor)) // 2 * 2), max(2, int(round(w_orig * factor)) // 2 * 2))
         else:
-            size = tuple(x_main.shape[-2:])
+            size = tuple(latent_shapes[0][-2:]) if packed else tuple(x.shape[-2:])
 
-        if nested:
-            # Only the first (video) latent is upscaled, the others (e.g. LTXAV audio) are stepped as is
-            xs, ds = x.unbind(), denoised.unbind()
-            x = NestedTensor([step_tensor(xs[0], ds[0], sigma, sigma_next, size, i)] +
-                             [step_tensor(xt, dt, sigma, sigma_next, None, i) for xt, dt in zip(xs[1:], ds[1:])])
+        if packed:
+            # Only the first (video) stream is upscaled, the others (e.g. audio) are stepped as is
+            xs, ds = comfy.utils.unpack_latents(x, latent_shapes), comfy.utils.unpack_latents(denoised, latent_shapes)
+            streams = [step_tensor(xs[0], ds[0], sigma, sigma_next, size, i)] + \
+                      [step_tensor(xt, dt, sigma, sigma_next, None, i) for xt, dt in zip(xs[1:], ds[1:])]
+            x, _ = comfy.utils.pack_latents(streams)
+            # The model conds, the preview callback and the final unpack all share this list, update it in place
+            latent_shapes[0] = streams[0].shape
         else:
             x = step_tensor(x, denoised, sigma, sigma_next, size, i)
 
