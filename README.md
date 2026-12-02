@@ -90,7 +90,7 @@ Use it inside a **Scheduled Sampler**, as a single step at a repeated sigma, so 
    ```
 2. Clone this repository (or place the extension folder here):
    ```bash
-   git clone <your-repo-url-here>
+   git clone https://github.com/dchatel/comfyui_davcha_samplingtricks
    ```
 3. Restart ComfyUI. The nodes will be available in the node menu under:
    * `davcha/noise/spectral`
