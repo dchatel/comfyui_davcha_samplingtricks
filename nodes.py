@@ -3,7 +3,7 @@ import torch
 from comfy_api.latest import io
 from comfy.samplers import KSAMPLER
 from .noise import *
-from .sampler import sampler_function, fourier_upscale_sampler_function
+from .sampler import sampler_function, fourier_upscale_sampler_function, BandNoise, unpacks_2x2
 
 # ------------------------------------------------------------
 # Noise nodes
@@ -161,6 +161,32 @@ class DavchaLatentNoise(io.ComfyNode):
 # ------------------------------------------------------------
 # Sampling nodes
 # ------------------------------------------------------------
+class DavchaBandNoise(io.ComfyNode):
+    """
+    Draws base_noise at the latent size times scale_ratio and keeps its low frequency band at the latent size.
+    Paired with Sampler Fourier Upscale (seed_noise), the upscaled image matches a direct generation at that size with the same seed.
+    """
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="DavchaBandNoise",
+            display_name="Band Noise",
+            category="davcha/noise/spectral",
+            inputs=[
+                io.Noise.Input("base_noise"),
+                io.Model.Input("model", tooltip="Its latent format decides the spatial grid of the band."),
+                io.Float.Input("scale_ratio", default=2.0, min=1.0, max=4.0, step=0.01, tooltip="Same value as Sampler Fourier Upscale."),
+            ],
+            outputs=[
+                io.Noise.Output(),
+            ]
+        )
+
+    @classmethod
+    def execute(cls, base_noise, model, scale_ratio) -> io.NodeOutput:
+        return io.NodeOutput(BandNoise(base_noise, scale_ratio, unpacks_2x2(model)))
+
 class DavchaScheduledSampler(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -204,6 +230,7 @@ class DavchaSamplerFourierUpscale(io.ComfyNode):
                 io.Float.Input("tukey_alpha", default=0.25, min=0.0, max=1.0, step=0.05, tooltip="Cosine taper width when using fourier_tukey."),
                 io.MultiType.Input("anchor_spectrum", types=[io.Sigmas, io.Float], optional=True, tooltip="Optional radial anchoring curve (0.0 to 1.0) over the original frequency band."),
                 io.Noise.Input("high_freq_noise", optional=True, tooltip="Optional Noise node (e.g. SpectralNoiseEQ) supplying the high frequencies. Its seed is offset by the step index."),
+                io.Boolean.Input("seed_noise", default=False, tooltip="Draw the seed's noise at the upscaled size and give every size its band of it (Decide-then-Render). Start from Band Noise with the same scale_ratio. high_freq_noise, if connected, draws that noise and must be Band Noise's base_noise."),
             ],
             outputs=[
                 io.Sampler.Output(),
@@ -211,7 +238,7 @@ class DavchaSamplerFourierUpscale(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, scale_ratio, scale_steps, denoised_upscale, noise_anchor, tukey_alpha, anchor_spectrum=None, high_freq_noise=None) -> io.NodeOutput:
+    def execute(cls, scale_ratio, scale_steps, denoised_upscale, noise_anchor, tukey_alpha, anchor_spectrum=None, high_freq_noise=None, seed_noise=False) -> io.NodeOutput:
         if anchor_spectrum is None:
             anchor_spectrum = 1.0
         if isinstance(anchor_spectrum, float):
@@ -227,6 +254,7 @@ class DavchaSamplerFourierUpscale(io.ComfyNode):
             "anchor_spectrum": anchor_spectrum.to(torch.float32),
             "tukey_alpha": tukey_alpha,
             "high_freq_noise": high_freq_noise,
+            "seed_noise": seed_noise,
         }))
 
 class DavchaEnsureDecreasingSigmas(io.ComfyNode):

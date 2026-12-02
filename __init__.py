@@ -9,6 +9,7 @@ class DavchaSamplingTricksExtension(ComfyExtension):
             DavchaScheduledSampler,
             DavchaMaskedNoise,
             DavchaLatentNoise,
+            DavchaBandNoise,
             DavchaEnsureDecreasingSigmas,
             DavchaSamplerFourierUpscale,
         ]

@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 from tqdm.auto import trange
 import comfy.utils
+import comfy.sample
 import comfy.model_sampling
 import comfy.latent_formats
 
@@ -101,39 +102,99 @@ def _upscale_denoised_4d(d4d: torch.Tensor, h2: int, w2: int, method: str, tukey
     return comfy.utils.common_upscale(d4d, w2, h2, method, "disabled")
 
 
+def _band_layout(h, w, h2, w2):
+    h0 = h2 // 2 - h // 2
+    w0 = w2 // 2 - w // 2
+    return h0, w0, h % 2 == 0 and h0 + h < h2, w % 2 == 0 and w0 + w < w2
+
+
+def _fold_band(fft_x, h, w):
+    # The (h, w) band of a larger centred spectrum. With an even band side, both ends of the larger spectrum
+    # fold into its Nyquist bins, so white noise keeps unit variance. _fourier_mix_noise_4d splits them back.
+    h0, w0, split_h, split_w = _band_layout(h, w, *fft_x.shape[-2:])
+    band = fft_x[..., h0:h0 + h, w0:w0 + w].clone()
+    col = fft_x[..., h0:h0 + h, w0 + w].clone() if split_w else None
+    if split_h:
+        band[..., 0, :] = (band[..., 0, :] + fft_x[..., h0 + h, w0:w0 + w]) * math.sqrt(0.5)
+        if split_w:
+            col[..., 0] = (col[..., 0] + fft_x[..., h0 + h, w0 + w]) * math.sqrt(0.5)
+    if split_w:
+        band[..., :, 0] = (band[..., :, 0] + col) * math.sqrt(0.5)
+    return band
+
+
+def _fourier_downscale_noise(x4d: torch.Tensor, h: int, w: int) -> torch.Tensor:
+    if tuple(x4d.shape[-2:]) == (h, w):
+        return x4d
+    fft_x = torch.fft.fftshift(torch.fft.fft2(x4d.to(torch.float32), dim=(-2, -1), norm="ortho"), dim=(-2, -1))
+    out = torch.fft.ifft2(torch.fft.ifftshift(_fold_band(fft_x, h, w), dim=(-2, -1)), dim=(-2, -1), norm="ortho").real
+    return out.to(x4d.dtype)
+
+
 def _fourier_mix_noise_4d(eps4d, fresh4d, anchor_spectrum, noise_anchor):
     if noise_anchor <= 0.0:
         return fresh4d
 
     _, _, h, w = eps4d.shape
-    _, _, h2, w2 = fresh4d.shape
-
-    h0 = h2 // 2 - h // 2
-    w0 = w2 // 2 - w // 2
-    split_h = h % 2 == 0 and h0 + h < h2
-    split_w = w % 2 == 0 and w0 + w < w2
-
-    # The Nyquist bins of the original band are split between both ends of the larger spectrum,
-    # each end taking half of the eps energy and filling the rest with its own fresh noise (Hermitian, unit variance)
+    h0, w0, split_h, split_w = _band_layout(h, w, *fresh4d.shape[-2:])
     mask = torch.clamp(create_radial_filter(anchor_spectrum, h, w, eps4d.device) * noise_anchor, 0.0, 1.0)
-    if split_h:
-        mask[0, :] *= 0.5
-    if split_w:
-        mask[:, 0] *= 0.5
 
     fft_e = torch.fft.fftshift(torch.fft.fft2(eps4d.to(torch.float32), dim=(-2, -1), norm="ortho"), dim=(-2, -1))
     fft_f = torch.fft.fftshift(torch.fft.fft2(fresh4d.to(torch.float32), dim=(-2, -1), norm="ortho"), dim=(-2, -1))
 
-    fft_f[..., h0:h0 + h, w0:w0 + w] = torch.sqrt(mask) * fft_e + torch.sqrt(1.0 - mask) * fft_f[..., h0:h0 + h, w0:w0 + w]
+    # Replace the band of the fresh noise by its mix with eps: the change is split back over both ends of the
+    # Nyquist bins. Fresh noise that already holds eps as its band (seed_noise) comes out unchanged.
+    fold_f = _fold_band(fft_f, h, w)
+    d = torch.sqrt(mask) * fft_e + (torch.sqrt(1.0 - mask) - 1.0) * fold_f
     if split_h:
-        fft_f[..., h0 + h, w0:w0 + w] = torch.sqrt(mask[0]) * fft_e[..., 0, :] + torch.sqrt(1.0 - mask[0]) * fft_f[..., h0 + h, w0:w0 + w]
+        d[..., 0, :] *= math.sqrt(0.5)
     if split_w:
-        fft_f[..., h0:h0 + h, w0 + w] = torch.sqrt(mask[:, 0]) * fft_e[..., :, 0] + torch.sqrt(1.0 - mask[:, 0]) * fft_f[..., h0:h0 + h, w0 + w]
+        d[..., :, 0] *= math.sqrt(0.5)
+    fft_f[..., h0:h0 + h, w0:w0 + w] += d
+    if split_h:
+        fft_f[..., h0 + h, w0:w0 + w] += d[..., 0, :]
+    if split_w:
+        fft_f[..., h0:h0 + h, w0 + w] += d[..., :, 0]
     if split_h and split_w:
-        fft_f[..., h0 + h, w0 + w] = torch.sqrt(mask[0, 0]) * fft_e[..., 0, 0] + torch.sqrt(1.0 - mask[0, 0]) * fft_f[..., h0 + h, w0 + w]
+        fft_f[..., h0 + h, w0 + w] += d[..., 0, 0]
 
     out = torch.fft.ifft2(torch.fft.ifftshift(fft_f, dim=(-2, -1)), dim=(-2, -1), norm="ortho").real
     return out.to(eps4d.dtype)
+
+
+def unpacks_2x2(model_patcher):
+    return isinstance(model_patcher.get_model_object("latent_format"), (comfy.latent_formats.Flux2, comfy.latent_formats.Wan22))
+
+
+def _upscaled_size(h, w, factor):
+    return max(2, int(round(h * factor)) // 2 * 2), max(2, int(round(w * factor)) // 2 * 2)
+
+
+def _noise_band(noise, size, unpack_2x2):
+    n4d, meta = _to_4d(noise)
+    h, w = size
+    if unpack_2x2:
+        n4d, h, w = F.pixel_shuffle(n4d, 2), h * 2, w * 2
+    n4d = _fourier_downscale_noise(n4d, h, w)
+    if unpack_2x2:
+        n4d = F.pixel_unshuffle(n4d, 2)
+    return _from_4d(n4d, meta)
+
+
+class BandNoise:
+    """The band of the noise drawn at the upscaled size, matching Sampler Fourier Upscale with seed_noise."""
+
+    def __init__(self, base_noise, scale_ratio, unpack_2x2):
+        self.base_noise = base_noise
+        self.scale_ratio = scale_ratio
+        self.unpack_2x2 = unpack_2x2
+        self.seed = getattr(base_noise, "seed", 0)
+
+    def generate_noise(self, input_latent):
+        samples = input_latent["samples"]
+        full_shape = (*samples.shape[:-2], *_upscaled_size(*samples.shape[-2:], self.scale_ratio))
+        full = self.base_noise.generate_noise({**input_latent, "samples": torch.empty(full_shape)})
+        return _noise_band(full, samples.shape[-2:], self.unpack_2x2)
 
 
 def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, callback=None, disable=None, **extra_options):
@@ -144,11 +205,12 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
     anchor_spectrum = extra_options.pop("anchor_spectrum")
     tukey_alpha = extra_options.pop("tukey_alpha")
     high_freq_noise = extra_options.pop("high_freq_noise")
+    seed_noise = extra_options.pop("seed_noise")
 
     extra_args = {} if extra_args is None else extra_args
     model_patcher = model_k.inner_model.model_patcher
     flow_mode = isinstance(model_patcher.get_model_object("model_sampling"), comfy.model_sampling.CONST)
-    patch_unpack_2x2 = isinstance(model_patcher.get_model_object("latent_format"), (comfy.latent_formats.Flux2, comfy.latent_formats.Wan22))
+    patch_unpack_2x2 = unpacks_2x2(model_patcher)
     partial_anchor = noise_anchor < 1.0 or bool((anchor_spectrum < 1.0).any())
     generator = torch.Generator().manual_seed(extra_args.get("seed", 0) + 1)
 
@@ -164,6 +226,8 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
     n_scale = n_active if scale_steps < 0 else min(scale_steps, n_active)
 
     def fresh_noise(shape, ref, step):
+        if seed_noise:
+            return _noise_band(eps_full, shape[-2:], patch_unpack_2x2)
         if high_freq_noise is None:
             return torch.randn(shape, generator=generator).to(device=ref.device, dtype=ref.dtype)
         step_noise = copy.copy(high_freq_noise)
@@ -195,6 +259,15 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
             return (1.0 - sigma_next) * denoised_t + sigma_next * eps_t
         return denoised_t + sigma_next * eps_t
 
+    if seed_noise:
+        # The noise of the upscaled size, as Band Noise draws it for the start. Every size takes its band of this noise.
+        full_shape = (*latent_shapes[0][:-2], *_upscaled_size(h_orig, w_orig, scale_ratio))
+        if high_freq_noise is None:
+            eps_full = comfy.sample.prepare_noise(torch.empty(full_shape), extra_args.get("seed", 0))
+        else:
+            eps_full = high_freq_noise.generate_noise({"samples": torch.empty(full_shape)})
+        eps_full = eps_full.to(device=x.device, dtype=x.dtype)
+
     for i in trange(len(sigmas) - 1, disable=disable):
         sigma = sigmas[i]
         sigma_next = sigmas[i + 1]
@@ -208,8 +281,7 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
             continue
 
         if i < n_scale:
-            factor = 1.0 + (scale_ratio - 1.0) * (i + 1) / n_scale
-            size = (max(2, int(round(h_orig * factor)) // 2 * 2), max(2, int(round(w_orig * factor)) // 2 * 2))
+            size = _upscaled_size(h_orig, w_orig, 1.0 + (scale_ratio - 1.0) * (i + 1) / n_scale)
         else:
             size = tuple(latent_shapes[0][-2:]) if packed else tuple(x.shape[-2:])
 
