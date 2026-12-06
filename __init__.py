@@ -12,6 +12,8 @@ class DavchaSamplingTricksExtension(ComfyExtension):
             DavchaBandNoise,
             DavchaEnsureDecreasingSigmas,
             DavchaSamplerFourierUpscale,
+            DavchaProbFormerRefine,
+            DavchaProbFormerDiversify,
         ]
         
 async def comfy_entrypoint() -> DavchaSamplingTricksExtension:

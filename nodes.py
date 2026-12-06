@@ -4,6 +4,7 @@ from comfy_api.latest import io
 from comfy.samplers import KSAMPLER
 from .noise import *
 from .sampler import sampler_function, fourier_upscale_sampler_function, BandNoise, unpacks_2x2
+from .probformer import refine_sampler_function, diversify_patch
 
 # ------------------------------------------------------------
 # Noise nodes
@@ -256,6 +257,70 @@ class DavchaSamplerFourierUpscale(io.ComfyNode):
             "high_freq_noise": high_freq_noise,
             "seed_noise": seed_noise,
         }))
+
+class DavchaProbFormerRefine(io.ComfyNode):
+    """
+    ProbFormer image refinement for DiT models: after each of the first steps, the most uncertain tokens
+    take the clean estimate of a re-noised copy of the latent.
+    """
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="DavchaProbFormerRefine",
+            display_name="ProbFormer Refine",
+            category="sampling/custom_sampling/samplers",
+            inputs=[
+                io.Sampler.Input("sampler"),
+                io.Int.Input("steps", default=3, min=1, max=100, tooltip="Refined steps, from the start. The paper refines the first 10% of the steps."),
+                io.Float.Input("depth", default=1.0, min=0.0, max=1.0, step=0.01, tooltip="Fraction of the dit blocks the uncertainty is measured after. Lower is faster, but early blocks mostly show positional patterns."),
+                io.Float.Input("fraction", default=0.4, min=0.01, max=1.0, step=0.01, tooltip="Fraction of the most uncertain tokens that are refined."),
+                io.Int.Input("candidates", default=4, min=2, max=16, tooltip="Re-noised copies used to measure the uncertainty."),
+            ],
+            outputs=[
+                io.Sampler.Output(),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, sampler, steps, depth, fraction, candidates) -> io.NodeOutput:
+        return io.NodeOutput(KSAMPLER(refine_sampler_function, extra_options={
+            "sampler": sampler,
+            "steps": steps,
+            "depth": depth,
+            "fraction": fraction,
+            "candidates": candidates,
+        }))
+
+class DavchaProbFormerDiversify(io.ComfyNode):
+    """
+    ProbFormer diversification for DiT models: noise scaled by the token uncertainty is added to the
+    tokens out of one block, at a few early steps.
+    """
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="DavchaProbFormerDiversify",
+            display_name="ProbFormer Diversify",
+            category="advanced/model",
+            inputs=[
+                io.Model.Input("model"),
+                io.Float.Input("depth", default=0.5, min=0.0, max=1.0, step=0.01, tooltip="Fraction of the dit blocks the tokens are perturbed after. The paper uses block 29 of 57 on Flux."),
+                io.Float.Input("strength", default=15.0, min=0.0, max=100.0, step=0.1),
+                io.Int.Input("candidates", default=4, min=2, max=16, tooltip="Re-noised copies used to measure the uncertainty."),
+                io.Int.Input("start_step", default=1, min=0, max=1000),
+                io.Int.Input("end_step", default=3, min=0, max=1000),
+                io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff, control_after_generate=True),
+            ],
+            outputs=[
+                io.Model.Output(),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, model, depth, strength, candidates, start_step, end_step, seed) -> io.NodeOutput:
+        return io.NodeOutput(diversify_patch(model, depth, strength, candidates, start_step, end_step, seed))
 
 class DavchaEnsureDecreasingSigmas(io.ComfyNode):
     @classmethod
