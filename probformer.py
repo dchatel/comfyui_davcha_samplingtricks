@@ -35,7 +35,8 @@ class BlockProbe:
     """
 
     def __init__(self, diffusion_model):
-        self.patch_size = diffusion_model.patch_size
+        # MOSS-Image, Fibo2, Qwen-Image 2.1 and LTX embed every latent pixel and have no patch_size
+        self.patch_size = getattr(diffusion_model, "patch_size", 1)
         self.max_blocks = max(len(m) for m in diffusion_model.modules() if isinstance(m, torch.nn.ModuleList))
         self.mode = None
         self.depth = 0
@@ -87,8 +88,14 @@ class BlockProbe:
 
             key = "img" if "img" in out else "x"
             to = args.get("transformer_options", {})
-            # Flux single blocks run on cat(txt, img); reference latents follow the target tokens
-            start = to["img_slice"][0] if to.get("block_type") == "single" and "img_slice" in to else 0
+            # Reference latents follow the target tokens. Flux single blocks run on cat(txt, img),
+            # Qwen-Image 2.1 puts the text and references first
+            if "prefix_len" in args:
+                start = args["prefix_len"]
+            elif to.get("block_type") == "single" and "img_slice" in to:
+                start = to["img_slice"][0]
+            else:
+                start = 0
             end = start + self.n_tokens
             if self.mode == "probe":
                 self.tokens = out[key][:, start:end].float()
