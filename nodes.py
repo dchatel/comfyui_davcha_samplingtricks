@@ -1,7 +1,7 @@
 import torch
 
 from comfy_api.latest import io
-from comfy.samplers import KSAMPLER
+from comfy.samplers import KSAMPLER, sampler_object
 from .noise import *
 from .sampler import sampler_function, fourier_upscale_sampler_function, BandNoise, unpacks_2x2
 
@@ -231,6 +231,7 @@ class DavchaSamplerFourierUpscale(io.ComfyNode):
                 io.MultiType.Input("anchor_spectrum", types=[io.Sigmas, io.Float], optional=True, tooltip="Optional radial anchoring curve (0.0 to 1.0) over the original frequency band."),
                 io.Noise.Input("high_freq_noise", optional=True, tooltip="Optional Noise node (e.g. SpectralNoiseEQ) supplying the high frequencies. Its seed is offset by the step index."),
                 io.Boolean.Input("seed_noise", default=False, tooltip="Draw the seed's noise at the upscaled size and give every size its band of it (Decide-then-Render). Start from Band Noise with the same scale_ratio. high_freq_noise, if connected, draws that noise and must be Band Noise's base_noise."),
+                io.Sampler.Input("sampler", optional=True, tooltip="Sampler running the steps, euler if not connected. Steps followed by a resize or a noise mix run one at a time, so multistep samplers lose their history there."),
             ],
             outputs=[
                 io.Sampler.Output(),
@@ -238,7 +239,9 @@ class DavchaSamplerFourierUpscale(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, scale_ratio, scale_steps, denoised_upscale, noise_anchor, tukey_alpha, anchor_spectrum=None, high_freq_noise=None, seed_noise=False) -> io.NodeOutput:
+    def execute(cls, scale_ratio, scale_steps, denoised_upscale, noise_anchor, tukey_alpha, anchor_spectrum=None, high_freq_noise=None, seed_noise=False, sampler=None) -> io.NodeOutput:
+        if sampler is None:
+            sampler = sampler_object("euler")
         if anchor_spectrum is None:
             anchor_spectrum = 1.0
         if isinstance(anchor_spectrum, float):
@@ -255,6 +258,7 @@ class DavchaSamplerFourierUpscale(io.ComfyNode):
             "tukey_alpha": tukey_alpha,
             "high_freq_noise": high_freq_noise,
             "seed_noise": seed_noise,
+            "sampler": sampler,
         }))
 
 class DavchaEnsureDecreasingSigmas(io.ComfyNode):

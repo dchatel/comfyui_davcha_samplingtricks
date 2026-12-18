@@ -206,6 +206,7 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
     tukey_alpha = extra_options.pop("tukey_alpha")
     high_freq_noise = extra_options.pop("high_freq_noise")
     seed_noise = extra_options.pop("seed_noise")
+    sampler = extra_options.pop("sampler")
 
     extra_args = {} if extra_args is None else extra_args
     model_patcher = model_k.inner_model.model_patcher
@@ -220,10 +221,11 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
 
     x = noise
     h_orig, w_orig = latent_shapes[0][-2:]
-    s_in = x.new_ones([x.shape[0]])
 
     n_active = int((sigmas[1:] > 0).sum())
     n_scale = n_active if scale_steps < 0 else min(scale_steps, n_active)
+    # Steps followed by a resize or a noise mix run one at a time, the rest in one call to the sampler
+    n_mixed = n_active if partial_anchor else n_scale
 
     def fresh_noise(shape, ref, step):
         if seed_noise:
@@ -234,30 +236,44 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
         step_noise.seed = high_freq_noise.seed + step
         return step_noise.generate_noise({"samples": torch.empty(shape)}).to(device=ref.device, dtype=ref.dtype)
 
-    def step_tensor(x_t, denoised_t, sigma, sigma_next, size, step):
+    def rescale_tensor(x_t, denoised_t, sigma, size, step):
+        resize = size != tuple(denoised_t.shape[-2:])
+        if not (resize or partial_anchor):
+            return x_t
+
         if flow_mode:
             eps_t = (x_t - (1.0 - sigma) * denoised_t) / sigma
         else:
             eps_t = (x_t - denoised_t) / sigma
 
-        resize = size is not None and size != tuple(denoised_t.shape[-2:])
-        if resize or (size is not None and partial_anchor):
-            d4d, meta = _to_4d(denoised_t)
-            e4d, _ = _to_4d(eps_t)
-            fresh4d, _ = _to_4d(fresh_noise((*denoised_t.shape[:-2], *size), denoised_t, step))
-            # Upscale and mix on the real spatial grid of 2x2 channel-patched latents
-            if patch_unpack_2x2:
-                d4d, e4d, fresh4d = F.pixel_shuffle(d4d, 2), F.pixel_shuffle(e4d, 2), F.pixel_shuffle(fresh4d, 2)
-            if resize:
-                d4d = _upscale_denoised_4d(d4d, *fresh4d.shape[-2:], denoised_upscale, tukey_alpha)
-            e4d = _fourier_mix_noise_4d(e4d, fresh4d, anchor_spectrum, noise_anchor)
-            if patch_unpack_2x2:
-                d4d, e4d = F.pixel_unshuffle(d4d, 2), F.pixel_unshuffle(e4d, 2)
-            denoised_t, eps_t = _from_4d(d4d, meta), _from_4d(e4d, meta)
+        d4d, meta = _to_4d(denoised_t)
+        e4d, _ = _to_4d(eps_t)
+        fresh4d, _ = _to_4d(fresh_noise((*denoised_t.shape[:-2], *size), denoised_t, step))
+        # Upscale and mix on the real spatial grid of 2x2 channel-patched latents
+        if patch_unpack_2x2:
+            d4d, e4d, fresh4d = F.pixel_shuffle(d4d, 2), F.pixel_shuffle(e4d, 2), F.pixel_shuffle(fresh4d, 2)
+        if resize:
+            d4d = _upscale_denoised_4d(d4d, *fresh4d.shape[-2:], denoised_upscale, tukey_alpha)
+        e4d = _fourier_mix_noise_4d(e4d, fresh4d, anchor_spectrum, noise_anchor)
+        if patch_unpack_2x2:
+            d4d, e4d = F.pixel_unshuffle(d4d, 2), F.pixel_unshuffle(e4d, 2)
+        denoised_t, eps_t = _from_4d(d4d, meta), _from_4d(e4d, meta)
 
         if flow_mode:
-            return (1.0 - sigma_next) * denoised_t + sigma_next * eps_t
-        return denoised_t + sigma_next * eps_t
+            return (1.0 - sigma) * denoised_t + sigma * eps_t
+        return denoised_t + sigma * eps_t
+
+    def run_sampler(x, start, end, disable):
+        last = {}
+
+        def step_callback(d):
+            last["denoised"] = d["denoised"]
+            if callback is not None:
+                callback({**d, "i": d["i"] + start})
+
+        step_args = {**extra_args, "seed": extra_args.get("seed", 0) + start}
+        x = sampler.sampler_function(model_k, x, sigmas[start:end + 1], extra_args=step_args, callback=step_callback, disable=disable, **sampler.extra_options)
+        return x, last.get("denoised")
 
     if seed_noise:
         # The noise of the upscaled size, as Band Noise draws it for the start. Every size takes its band of this noise.
@@ -268,17 +284,10 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
             eps_full = high_freq_noise.generate_noise({"samples": torch.empty(full_shape)})
         eps_full = eps_full.to(device=x.device, dtype=x.dtype)
 
-    for i in trange(len(sigmas) - 1, disable=disable):
-        sigma = sigmas[i]
-        sigma_next = sigmas[i + 1]
-
-        denoised = model_k(x, sigma * s_in, **extra_args)
-        if callback is not None:
-            callback({"x": x, "i": i, "sigma": sigma, "sigma_hat": sigma, "denoised": denoised})
-
-        if sigma_next == 0:
-            x = denoised
-            continue
+    for i in trange(n_mixed, disable=disable):
+        # The sampler steps to the next sigma, where the latent is split again with its last denoised estimate
+        x, denoised = run_sampler(x, i, i + 1, True)
+        sigma = sigmas[i + 1]
 
         if i < n_scale:
             size = _upscaled_size(h_orig, w_orig, 1.0 + (scale_ratio - 1.0) * (i + 1) / n_scale)
@@ -286,14 +295,15 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
             size = tuple(latent_shapes[0][-2:]) if packed else tuple(x.shape[-2:])
 
         if packed:
-            # Only the first (video) stream is upscaled, the others (e.g. audio) are stepped as is
+            # Only the first (video) stream is upscaled, the others (e.g. audio) are kept as is
             xs, ds = comfy.utils.unpack_latents(x, latent_shapes), comfy.utils.unpack_latents(denoised, latent_shapes)
-            streams = [step_tensor(xs[0], ds[0], sigma, sigma_next, size, i)] + \
-                      [step_tensor(xt, dt, sigma, sigma_next, None, i) for xt, dt in zip(xs[1:], ds[1:])]
+            streams = [rescale_tensor(xs[0], ds[0], sigma, size, i)] + xs[1:]
             x, _ = comfy.utils.pack_latents(streams)
             # The model conds, the preview callback and the final unpack all share this list, update it in place
             latent_shapes[0] = streams[0].shape
         else:
-            x = step_tensor(x, denoised, sigma, sigma_next, size, i)
+            x = rescale_tensor(x, denoised, sigma, size, i)
 
+    if n_mixed < len(sigmas) - 1:
+        x, _ = run_sampler(x, n_mixed, len(sigmas) - 1, disable)
     return x

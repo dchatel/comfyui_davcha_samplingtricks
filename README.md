@@ -66,6 +66,7 @@ A sampler that upscales the latent *during* sampling. At each scaling step it sp
   * `tukey_alpha`: Cosine taper width of the spectrum when using `fourier_tukey`.
   * `anchor_spectrum` *(optional)*: Radial curve (Sigmas or Float) modulating `noise_anchor` from low to high frequencies.
   * `high_freq_noise` *(optional)*: Noise node supplying the fresh noise. Its seed is offset by the step index; without it, noise is generated from the sampler seed.
+  * `sampler` *(optional)*: Sampler running the steps (`euler` if not connected). The sampler steps to the next sigma, then the latent is split again there with its last denoised estimate and rescaled. Steps followed by a resize or a noise mix run one at a time, so multistep samplers (DPM++ 2M, res_multistep…) restart their history there; the steps after the ramp run in one call. A zero-length step (repeated sigma, as in the recipe below) makes `dpmpp_sde` and `dpmpp_2m_sde` return NaN, as they do outside this node.
 * **Notes:**
   * Flow-matching and EPS models are detected from the model itself. 2x2 channel-patched latents (**Flux.2**, **Wan 2.2**) are unpacked before upscaling, so the upscale works on the real spatial grid.
   * Video latents are upscaled frame by frame. With `NestedTensor` latents, only the first (video) latent is upscaled.
