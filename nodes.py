@@ -232,6 +232,8 @@ class DavchaSamplerFourierUpscale(io.ComfyNode):
                 io.Noise.Input("high_freq_noise", optional=True, tooltip="Optional Noise node (e.g. SpectralNoiseEQ) supplying the high frequencies. Its seed is offset by the step index."),
                 io.Boolean.Input("seed_noise", default=False, tooltip="Draw the seed's noise at the upscaled size and give every size its band of it (Decide-then-Render). Start from Band Noise with the same scale_ratio. high_freq_noise, if connected, draws that noise and must be Band Noise's base_noise."),
                 io.Sampler.Input("sampler", optional=True, tooltip="Sampler running the steps, euler if not connected. Steps followed by a resize or a noise mix run one at a time, so multistep samplers lose their history there."),
+                io.Vae.Input("vae", optional=True, tooltip="Upscale the denoised estimate in pixel space: decode, resize with denoised_upscale, encode. Avoids the doubled edges of latents whose cells encode their own detail (Qwen Image 2.1, MiniMax H3)."),
+                io.LatentUpscaleModel.Input("upscale_model", optional=True, tooltip="Upscale the denoised estimate with a latent upscale model instead (MiniMax H3, Hunyuan Video 1.5, LTX). The LTX upsampler also needs the vae input, for its latent statistics."),
             ],
             outputs=[
                 io.Sampler.Output(),
@@ -239,7 +241,7 @@ class DavchaSamplerFourierUpscale(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, scale_ratio, scale_steps, denoised_upscale, noise_anchor, tukey_alpha, anchor_spectrum=None, high_freq_noise=None, seed_noise=False, sampler=None) -> io.NodeOutput:
+    def execute(cls, scale_ratio, scale_steps, denoised_upscale, noise_anchor, tukey_alpha, anchor_spectrum=None, high_freq_noise=None, seed_noise=False, sampler=None, vae=None, upscale_model=None) -> io.NodeOutput:
         if sampler is None:
             sampler = sampler_object("euler")
         if anchor_spectrum is None:
@@ -259,6 +261,8 @@ class DavchaSamplerFourierUpscale(io.ComfyNode):
             "high_freq_noise": high_freq_noise,
             "seed_noise": seed_noise,
             "sampler": sampler,
+            "vae": vae,
+            "upscale_model": upscale_model,
         }))
 
 class DavchaEnsureDecreasingSigmas(io.ComfyNode):

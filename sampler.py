@@ -7,7 +7,11 @@ from tqdm.auto import trange
 import comfy.utils
 import comfy.sample
 import comfy.model_sampling
+import comfy.model_management
 import comfy.latent_formats
+from comfy.ldm.hunyuan_video.upsampler import HunyuanVideo15SRModel
+from comfy.ldm.lightricks.latent_upsampler import LatentUpsampler
+from comfy.ldm.minimax.latent_upscaler import MiniMaxH3LatentUpscaler
 
 from .noise import create_radial_filter
 
@@ -100,6 +104,44 @@ def _upscale_denoised_4d(d4d: torch.Tensor, h2: int, w2: int, method: str, tukey
     if method == "bislerp":
         return comfy.utils.bislerp(d4d, w2, h2)
     return comfy.utils.common_upscale(d4d, w2, h2, method, "disabled")
+
+
+def _model_upscale(upscale_model, latent, size, method, tukey_alpha, vae):
+    if isinstance(upscale_model, HunyuanVideo15SRModel):
+        x4d, meta = _to_4d(latent)
+        return upscale_model.resample_latent(_from_4d(_upscale_denoised_4d(x4d, *size, method, tukey_alpha), meta))
+    model = upscale_model.model
+    if isinstance(model, MiniMaxH3LatentUpscaler):
+        target = (latent.shape[2], *size)
+        comfy.model_management.load_models_gpu([upscale_model], memory_required=model.memory_required(latent.shape, target))
+        return model(latent.to(device=upscale_model.load_device, dtype=upscale_model.model_dtype()), target)
+    if isinstance(model, LatentUpsampler):
+        if vae is None:
+            raise ValueError("[DavchaFourierUpscale] The LTX latent upsampler needs the vae input for its latent statistics.")
+        # A fixed factor, on latents un-normalized with the VAE statistics
+        stats = vae.first_stage_model.per_channel_statistics
+        comfy.model_management.load_models_gpu([upscale_model], memory_required=math.prod(latent.shape) * 3000.0)
+        out = stats.normalize(model(stats.un_normalize(latent.to(device=upscale_model.load_device, dtype=upscale_model.model_dtype()))))
+        # Resizing latents breaks their cells, other step sizes go through pixel space
+        return out if tuple(out.shape[-2:]) == tuple(size) else _pixel_resize(vae, out, size, method, tukey_alpha)
+    raise ValueError(f"[DavchaFourierUpscale] Unsupported latent upscale model: {type(model).__name__}")
+
+
+def _pixel_resize(vae, latent, size, method, tukey_alpha):
+    images = vae.decode(latent).to(latent.device)
+    ratio = vae.spacial_compression_decode()
+    flat = images.reshape(-1, *images.shape[-3:]).movedim(-1, 1)
+    h2, w2 = size[0] * ratio, size[1] * ratio
+    if h2 < flat.shape[-2]:
+        flat = comfy.utils.common_upscale(flat, w2, h2, "area", "disabled")
+    else:
+        flat = _upscale_denoised_4d(flat, h2, w2, method, tukey_alpha)
+    flat = flat.clamp(0.0, 1.0).movedim(1, -1)
+    images = flat.reshape(*images.shape[:-3], *flat.shape[1:])
+    if images.ndim == 5:
+        # Video VAEs encode one [T, H, W, C] clip at a time
+        return torch.cat([vae.encode(clip) for clip in images])
+    return vae.encode(images)
 
 
 def _band_layout(h, w, h2, w2):
@@ -207,11 +249,14 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
     high_freq_noise = extra_options.pop("high_freq_noise")
     seed_noise = extra_options.pop("seed_noise")
     sampler = extra_options.pop("sampler")
+    upscale_model = extra_options.pop("upscale_model")
+    vae = extra_options.pop("vae")
 
     extra_args = {} if extra_args is None else extra_args
     model_patcher = model_k.inner_model.model_patcher
     flow_mode = isinstance(model_patcher.get_model_object("model_sampling"), comfy.model_sampling.CONST)
     patch_unpack_2x2 = unpacks_2x2(model_patcher)
+    latent_format = model_patcher.get_model_object("latent_format")
     partial_anchor = noise_anchor < 1.0 or bool((anchor_spectrum < 1.0).any())
     generator = torch.Generator().manual_seed(extra_args.get("seed", 0) + 1)
 
@@ -236,6 +281,24 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
         step_noise.seed = high_freq_noise.seed + step
         return step_noise.generate_noise({"samples": torch.empty(shape)}).to(device=ref.device, dtype=ref.dtype)
 
+    def upscale_denoised(denoised_t, size):
+        shape = (*denoised_t.shape[:-2], *size)
+        if upscale_model is not None or vae is not None:
+            # Latent upscale models and the VAE work on the native latents, out of the model space
+            latent = latent_format.process_out(denoised_t)
+            if upscale_model is not None:
+                latent = _model_upscale(upscale_model, latent, size, denoised_upscale, tukey_alpha, vae)
+            else:
+                latent = _pixel_resize(vae, latent, size, denoised_upscale, tukey_alpha)
+            return latent_format.process_in(latent.reshape(shape).to(device=denoised_t.device, dtype=denoised_t.dtype))
+        d4d, meta = _to_4d(denoised_t)
+        # Upscale on the real spatial grid of 2x2 channel-patched latents
+        if patch_unpack_2x2:
+            d4d = F.pixel_unshuffle(_upscale_denoised_4d(F.pixel_shuffle(d4d, 2), size[0] * 2, size[1] * 2, denoised_upscale, tukey_alpha), 2)
+        else:
+            d4d = _upscale_denoised_4d(d4d, *size, denoised_upscale, tukey_alpha)
+        return _from_4d(d4d, meta)
+
     def rescale_tensor(x_t, denoised_t, sigma, size, step):
         resize = size != tuple(denoised_t.shape[-2:])
         if not (resize or partial_anchor):
@@ -246,18 +309,17 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
         else:
             eps_t = (x_t - denoised_t) / sigma
 
-        d4d, meta = _to_4d(denoised_t)
-        e4d, _ = _to_4d(eps_t)
-        fresh4d, _ = _to_4d(fresh_noise((*denoised_t.shape[:-2], *size), denoised_t, step))
-        # Upscale and mix on the real spatial grid of 2x2 channel-patched latents
-        if patch_unpack_2x2:
-            d4d, e4d, fresh4d = F.pixel_shuffle(d4d, 2), F.pixel_shuffle(e4d, 2), F.pixel_shuffle(fresh4d, 2)
         if resize:
-            d4d = _upscale_denoised_4d(d4d, *fresh4d.shape[-2:], denoised_upscale, tukey_alpha)
+            denoised_t = upscale_denoised(denoised_t, size)
+        e4d, meta = _to_4d(eps_t)
+        fresh4d, _ = _to_4d(fresh_noise(denoised_t.shape, denoised_t, step))
+        # Mix on the real spatial grid of 2x2 channel-patched latents
+        if patch_unpack_2x2:
+            e4d, fresh4d = F.pixel_shuffle(e4d, 2), F.pixel_shuffle(fresh4d, 2)
         e4d = _fourier_mix_noise_4d(e4d, fresh4d, anchor_spectrum, noise_anchor)
         if patch_unpack_2x2:
-            d4d, e4d = F.pixel_unshuffle(d4d, 2), F.pixel_unshuffle(e4d, 2)
-        denoised_t, eps_t = _from_4d(d4d, meta), _from_4d(e4d, meta)
+            e4d = F.pixel_unshuffle(e4d, 2)
+        eps_t = _from_4d(e4d, meta)
 
         if flow_mode:
             return (1.0 - sigma) * denoised_t + sigma * eps_t
