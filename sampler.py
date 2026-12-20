@@ -9,11 +9,13 @@ import comfy.sample
 import comfy.model_sampling
 import comfy.model_management
 import comfy.latent_formats
+import comfy.model_patcher
 from comfy.ldm.hunyuan_video.upsampler import HunyuanVideo15SRModel
 from comfy.ldm.lightricks.latent_upsampler import LatentUpsampler
 from comfy.ldm.minimax.latent_upscaler import MiniMaxH3LatentUpscaler
 
 from .noise import create_radial_filter
+from .latent_upscaler import SigmaLatentUpscaler
 
 def sampler_function(model_k, noise, sigmas, extra_args=None, callback=None, disable=None, **extra_options):
     samplers = extra_options.pop('samplers')
@@ -127,6 +129,13 @@ def _model_upscale(upscale_model, latent, size, method, tukey_alpha, vae):
     raise ValueError(f"[DavchaFourierUpscale] Unsupported latent upscale model: {type(model).__name__}")
 
 
+def _sigma_upscaler_correction(patcher, fourier_x, lr_size, sigma):
+    comfy.model_management.load_models_gpu([patcher])
+    dtype = patcher.model_dtype()
+    sigmas = torch.full((fourier_x.shape[0],), float(sigma), device=patcher.load_device, dtype=dtype)
+    return patcher.model(fourier_x.to(device=patcher.load_device, dtype=dtype), lr_size, sigmas).to(fourier_x)
+
+
 def _pixel_resize(vae, latent, size, method, tukey_alpha):
     images = vae.decode(latent).to(latent.device)
     ratio = vae.spacial_compression_decode()
@@ -173,16 +182,43 @@ def _fourier_downscale_noise(x4d: torch.Tensor, h: int, w: int) -> torch.Tensor:
     return out.to(x4d.dtype)
 
 
+def _centred_fft(x4d):
+    return torch.fft.fftshift(torch.fft.fft2(x4d.to(torch.float32), dim=(-2, -1), norm="ortho"), dim=(-2, -1))
+
+
+def _centred_ifft(fft_x):
+    return torch.fft.ifft2(torch.fft.ifftshift(fft_x, dim=(-2, -1)), dim=(-2, -1), norm="ortho").real
+
+
+def _anchor_mask(anchor_spectrum, noise_anchor, h, w, device):
+    return torch.clamp(create_radial_filter(anchor_spectrum, h, w, device) * noise_anchor, 0.0, 1.0)
+
+
+def _radial_power(fft_e):
+    # Mean power of a centred spectrum over rings, per channel: white noise gives 1
+    h, w = fft_e.shape[-2:]
+    y = torch.linspace(-1, 1, h, device=fft_e.device)[:, None]
+    x = torch.linspace(-1, 1, w, device=fft_e.device)[None, :]
+    radius = torch.sqrt(x * x + y * y)
+    bins = max(h, w) // 2
+    idx = (radius / radius.max() * (bins - 1)).round().long().flatten()
+    power = fft_e.abs().square().flatten(-2)
+    total = power.new_zeros((*power.shape[:-1], bins)).index_add_(-1, idx, power)
+    count = torch.bincount(idx, minlength=bins).to(power)
+    return (total / count)[..., idx].unflatten(-1, (h, w))
+
+
 def _fourier_mix_noise_4d(eps4d, fresh4d, anchor_spectrum, noise_anchor):
     if noise_anchor <= 0.0:
         return fresh4d
+    mask = _anchor_mask(anchor_spectrum, noise_anchor, *eps4d.shape[-2:], eps4d.device)
+    return _mix_noise_band(_centred_fft(eps4d), fresh4d, mask).to(eps4d.dtype)
 
-    _, _, h, w = eps4d.shape
+
+def _mix_noise_band(fft_e, fresh4d, mask):
+    h, w = fft_e.shape[-2:]
     h0, w0, split_h, split_w = _band_layout(h, w, *fresh4d.shape[-2:])
-    mask = torch.clamp(create_radial_filter(anchor_spectrum, h, w, eps4d.device) * noise_anchor, 0.0, 1.0)
-
-    fft_e = torch.fft.fftshift(torch.fft.fft2(eps4d.to(torch.float32), dim=(-2, -1), norm="ortho"), dim=(-2, -1))
-    fft_f = torch.fft.fftshift(torch.fft.fft2(fresh4d.to(torch.float32), dim=(-2, -1), norm="ortho"), dim=(-2, -1))
+    fft_f = _centred_fft(fresh4d)
 
     # Replace the band of the fresh noise by its mix with eps: the change is split back over both ends of the
     # Nyquist bins. Fresh noise that already holds eps as its band (seed_noise) comes out unchanged.
@@ -199,9 +235,29 @@ def _fourier_mix_noise_4d(eps4d, fresh4d, anchor_spectrum, noise_anchor):
         fft_f[..., h0:h0 + h, w0 + w] += d[..., :, 0]
     if split_h and split_w:
         fft_f[..., h0 + h, w0 + w] += d[..., 0, 0]
+    return _centred_ifft(fft_f)
 
-    out = torch.fft.ifft2(torch.fft.ifftshift(fft_f, dim=(-2, -1)), dim=(-2, -1), norm="ortho").real
-    return out.to(eps4d.dtype)
+
+def _anchor_noise_estimate(eps4d, fresh4d, anchor_spectrum, noise_anchor):
+    """Anchors only the Wiener estimate of the noise in eps, per ring and channel: the power above white noise is
+    content the model would read as signal at the new size. Fresh noise fills the variance it lacks."""
+    if noise_anchor <= 0.0:
+        return fresh4d
+    mask = _anchor_mask(anchor_spectrum, noise_anchor, *eps4d.shape[-2:], eps4d.device)
+    fft_e = _centred_fft(eps4d)
+    power = _radial_power(fft_e).clamp(min=1.0)
+    return _mix_noise_band(fft_e / power.sqrt(), fresh4d, mask / power).to(eps4d.dtype)
+
+
+def sigma_upscale_latent(upscale_model, x4d, size):
+    """Clean latent upscale: zero-padded spectrum, then the codes corrected by a Sigma Latent Upscaler."""
+    up = fourier_upscale_latent(x4d, *size)
+    return up + _sigma_upscaler_correction(upscale_model, up, x4d.shape[-2:], 0.0)
+
+
+def fourier_upscale_latent(x4d, h2, w2):
+    """Zero-padded spectrum of x at (h2, w2): the anchoring of _fourier_mix_noise_4d with no fresh noise."""
+    return _fourier_mix_noise_4d(x4d, x4d.new_zeros((*x4d.shape[:-2], h2, w2)), torch.ones(1), 1.0)
 
 
 def unpacks_2x2(model_patcher):
@@ -258,6 +314,8 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
     patch_unpack_2x2 = unpacks_2x2(model_patcher)
     latent_format = model_patcher.get_model_object("latent_format")
     partial_anchor = noise_anchor < 1.0 or bool((anchor_spectrum < 1.0).any())
+    # A Sigma Latent Upscaler also changes how the noise is anchored
+    sigma_upscaler = isinstance(upscale_model, comfy.model_patcher.ModelPatcher) and isinstance(upscale_model.model, SigmaLatentUpscaler)
     generator = torch.Generator().manual_seed(extra_args.get("seed", 0) + 1)
 
     # Multi-stream latents (LTXAV, MiniMax H3 video+audio) reach the sampler flat-packed as [B, 1, N]
@@ -303,6 +361,16 @@ def fourier_upscale_sampler_function(model_k, noise, sigmas, extra_args=None, ca
         resize = size != tuple(denoised_t.shape[-2:])
         if not (resize or partial_anchor):
             return x_t
+
+        if resize and sigma_upscaler:
+            # The network corrects the codes of d as a clean latent (sigma 0): run on x, it also turns the noise
+            # into structures
+            x4d, meta = _to_4d(x_t)
+            d4d, _ = _to_4d(denoised_t)
+            fresh4d, _ = _to_4d(fresh_noise((*x_t.shape[:-2], *size), x_t, step))
+            e4d = _anchor_noise_estimate((x4d - (1.0 - sigma) * d4d) / sigma, fresh4d, anchor_spectrum, noise_anchor)
+            d_up = sigma_upscale_latent(upscale_model, d4d, size)
+            return _from_4d((1.0 - sigma) * d_up + sigma * e4d, meta)
 
         if flow_mode:
             eps_t = (x_t - (1.0 - sigma) * denoised_t) / sigma

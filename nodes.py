@@ -1,9 +1,18 @@
 import torch
 
+import comfy.latent_formats
+import comfy.model_management
+import comfy.model_patcher
+import comfy.ops
+import comfy.utils
+import folder_paths
 from comfy_api.latest import io
 from comfy.samplers import KSAMPLER, sampler_object
 from .noise import *
-from .sampler import sampler_function, fourier_upscale_sampler_function, BandNoise, unpacks_2x2
+from .sampler import sampler_function, fourier_upscale_sampler_function, BandNoise, unpacks_2x2, sigma_upscale_latent
+from .latent_upscaler import SigmaLatentUpscaler
+
+SigmaUpscaler = io.Custom("DAVCHA_SIGMA_UPSCALER")
 
 # ------------------------------------------------------------
 # Noise nodes
@@ -210,6 +219,67 @@ class DavchaScheduledSampler(io.ComfyNode):
         
         return io.NodeOutput(KSAMPLER(sampler_function, extra_options={'samplers': samplers, 'splits': splits_list}))
 
+class DavchaLoadSigmaUpscaler(io.ComfyNode):
+    """
+    Loads a sigma-conditioned latent upscaler for Sampler Fourier Upscale.
+    """
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="DavchaLoadSigmaUpscaler",
+            display_name="Load Sigma Latent Upscaler",
+            category="loaders",
+            inputs=[
+                io.Combo.Input("model_name", options=folder_paths.get_filename_list("latent_upscale_models")),
+            ],
+            outputs=[
+                SigmaUpscaler.Output(),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, model_name) -> io.NodeOutput:
+        sd = comfy.utils.load_torch_file(folder_paths.get_full_path_or_raise("latent_upscale_models", model_name), safe_load=True)
+        model = SigmaLatentUpscaler(
+            latent_channels=sd["conv_out.weight"].shape[0],
+            channels=sd["conv_in.weight"].shape[0],
+            num_blocks=len({k.split(".")[1] for k in sd if k.startswith("blocks.")}),
+            dtype=comfy.model_management.vae_dtype(allowed_dtypes=[torch.bfloat16, torch.float32]),
+            operations=comfy.ops.disable_weight_init)
+        patcher = comfy.model_patcher.CoreModelPatcher(model, load_device=comfy.model_management.get_torch_device(), offload_device=comfy.model_management.unet_offload_device())
+        model.load_state_dict(sd, assign=patcher.is_dynamic())
+        return io.NodeOutput(patcher)
+
+class DavchaSigmaUpscaleLatent(io.ComfyNode):
+    """
+    Upscales a clean Qwen Image 2.1 latent with a Sigma Latent Upscaler.
+    """
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="DavchaSigmaUpscaleLatent",
+            display_name="Upscale Latent With Sigma Upscaler",
+            category="latent",
+            inputs=[
+                SigmaUpscaler.Input("upscale_model"),
+                io.Latent.Input("samples"),
+                io.Float.Input("scale_by", default=2.0, min=1.0, max=4.0, step=0.01),
+            ],
+            outputs=[
+                io.Latent.Output(),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, upscale_model, samples, scale_by) -> io.NodeOutput:
+        latent_format = comfy.latent_formats.QwenImage21()
+        x = latent_format.process_in(samples["samples"])
+        size = (round(x.shape[-2] * scale_by), round(x.shape[-1] * scale_by))
+        x = sigma_upscale_latent(upscale_model, x.to(upscale_model.load_device, torch.float32), size)
+        return io.NodeOutput({"samples": latent_format.process_out(x).cpu()})
+
 class DavchaSamplerFourierUpscale(io.ComfyNode):
     """
     Latent upscaler sampler with energy-preserving Fourier noise anchoring.
@@ -233,7 +303,7 @@ class DavchaSamplerFourierUpscale(io.ComfyNode):
                 io.Boolean.Input("seed_noise", default=False, tooltip="Draw the seed's noise at the upscaled size and give every size its band of it (Decide-then-Render). Start from Band Noise with the same scale_ratio. high_freq_noise, if connected, draws that noise and must be Band Noise's base_noise."),
                 io.Sampler.Input("sampler", optional=True, tooltip="Sampler running the steps, euler if not connected. Steps followed by a resize or a noise mix run one at a time, so multistep samplers lose their history there."),
                 io.Vae.Input("vae", optional=True, tooltip="Upscale the denoised estimate in pixel space: decode, resize with denoised_upscale, encode. Avoids the doubled edges of latents whose cells encode their own detail (Qwen Image 2.1, MiniMax H3)."),
-                io.LatentUpscaleModel.Input("upscale_model", optional=True, tooltip="Upscale the denoised estimate with a latent upscale model instead (MiniMax H3, Hunyuan Video 1.5, LTX). The LTX upsampler also needs the vae input, for its latent statistics."),
+                io.MultiType.Input("upscale_model", types=[io.LatentUpscaleModel, SigmaUpscaler], optional=True, tooltip="Upscale the denoised estimate with a latent upscale model instead (MiniMax H3, Hunyuan Video 1.5, LTX). The LTX upsampler also needs the vae input, for its latent statistics. A Sigma Latent Upscaler (Qwen Image 2.1) corrects the Fourier upscale of the denoised estimate; noise_anchor then only keeps the part of the noise that is still white."),
             ],
             outputs=[
                 io.Sampler.Output(),

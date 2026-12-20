@@ -69,6 +69,7 @@ A sampler that upscales the latent *during* sampling. At each scaling step it sp
   * `sampler` *(optional)*: Sampler running the steps (`euler` if not connected). The sampler steps to the next sigma, then the latent is split again there with its last denoised estimate and rescaled. Steps followed by a resize or a noise mix run one at a time, so multistep samplers (DPM++ 2M, res_multistep…) restart their history there; the steps after the ramp run in one call. A zero-length step (repeated sigma, as in the recipe below) makes `dpmpp_sde` and `dpmpp_2m_sde` return NaN, as they do outside this node.
   * `vae` *(optional)*: Upscales the denoised estimate in pixel space (decode, resize with `denoised_upscale`, encode). Latents whose cells encode their own detail (**Qwen Image 2.1**, **MiniMax H3**, packed **Flux.2** less so) show doubled edges and text when interpolated directly; this avoids it, for one VAE round trip per scaling step (~0.9 s at 4 Mpx with Qwen Image 2.1 on an RTX 4090).
   * `upscale_model` *(optional)*: Upscales the denoised estimate with a latent upscale model (`Load Latent Upscale Model`) instead: **MiniMax H3** (any ratio), **Hunyuan Video 1.5** SR (after a resize with `denoised_upscale`), **LTX** (×2, needs `vae` for its latent statistics; other step sizes go through pixel space). Takes precedence over `vae`.
+    Also accepts a **Sigma Latent Upscaler** (Qwen Image 2.1, any ratio, no VAE round trip). With it, `noise_anchor` only keeps the part of the old noise that is still white noise, measured per frequency ring and channel; the rest of it is content the model would turn into drops and confetti at the new size, and is replaced by fresh noise. `anchor_spectrum` still shapes `noise_anchor` over frequencies.
 * **Notes:**
   * Flow-matching and EPS models are detected from the model itself. 2x2 channel-patched latents (**Flux.2**, **Wan 2.2**) are unpacked before upscaling, so the upscale works on the real spatial grid.
   * Video latents are upscaled frame by frame. With `NestedTensor` latents, only the first (video) latent is upscaled.
@@ -82,6 +83,12 @@ Use it inside a **Scheduled Sampler**, as a single step at a repeated sigma, so 
   * `sampler1`: **Sampler Fourier Upscale** (`scale_ratio` `1.26`, `scale_steps` `-1`, `bislerp`, `noise_anchor` `1.0`) for the upscale step (`0.966 → 0.966`).
   * `sampler2`: `SamplerER_SDE` (Reverse-time SDE, max_stage `3`, eta `1.0`) for the remaining steps at the new resolution.
 * A structured noise (e.g. RES4LYF `AdvancedNoise`, fractal) plugged into `high_freq_noise` works well for the new high frequencies.
+
+### 📦 Load Sigma Latent Upscaler (`DavchaLoadSigmaUpscaler`)
+Loads a Sigma Latent Upscaler from `models/latent_upscale_models`, for the `upscale_model` input of **Sampler Fourier Upscale** and for **Upscale Latent With Sigma Upscaler**. The network size is read from the file. It corrects the Fourier upscale of a Qwen Image 2.1 latent, for any ratio from 1 to 4.
+
+### 🔎 Upscale Latent With Sigma Upscaler (`DavchaSigmaUpscaleLatent`)
+Upscales a clean Qwen Image 2.1 latent by `scale_by` (Fourier upscale, then the network's correction), without a VAE round trip. Use it before a second sampling pass, or before decoding: upscaling ×2 and downscaling the decoded image back gives sharp fine detail.
 
 ---
 
