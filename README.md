@@ -85,7 +85,7 @@ Use it inside a **Scheduled Sampler**, as a single step at a repeated sigma, so 
 * A structured noise (e.g. RES4LYF `AdvancedNoise`, fractal) plugged into `high_freq_noise` works well for the new high frequencies.
 
 ### 📦 Load Sigma Latent Upscaler (`DavchaLoadSigmaUpscaler`)
-Loads a Sigma Latent Upscaler from `models/latent_upscale_models`, for the `upscale_model` input of **Sampler Fourier Upscale** and for **Upscale Latent With Sigma Upscaler**. The network size is read from the file. It corrects the Fourier upscale of a Qwen Image 2.1 latent, for any ratio from 1 to 4.
+Loads a Sigma Latent Upscaler ([weights for Qwen Image 2.1](https://huggingface.co/davcha/qwen21-sigma-latent-upscaler)) from `models/latent_upscale_models`, for the `upscale_model` input of **Sampler Fourier Upscale** and for **Upscale Latent With Sigma Upscaler**. The network size is read from the file. It corrects the Fourier upscale of a Qwen Image 2.1 latent, for any ratio from 1 to 4.
 
 ### 🔎 Upscale Latent With Sigma Upscaler (`DavchaSigmaUpscaleLatent`)
 Upscales a clean Qwen Image 2.1 latent by `scale_by` (Fourier upscale, then the network's correction), without a VAE round trip. Use it before a second sampling pass, or before decoding: upscaling ×2 and downscaling the decoded image back gives sharp fine detail.
